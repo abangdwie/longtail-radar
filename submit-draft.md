@@ -12,7 +12,7 @@ Longtail Radar: radar token Solana di luar top-50 yang diam-diam menguat — sko
 
 ## Live Demo URL
 
-[ISI SETELAH DEPLOY]
+https://abangdwie.github.io/longtail-radar/
 
 ## GitHub URL
 
