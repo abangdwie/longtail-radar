@@ -94,12 +94,21 @@ function computeScore(coin, avgVol7d, isTrending) {
   var trendingScore = isTrending ? 15 : 0;
 
   var total = surge + momentum + turnoverScore + trendingScore;
-  total = clamp(total, 0, 100);
+  /* Bulatkan komponen DULU, baru jumlahkan — supaya total yang tampil
+   * SAMA PERSIS dengan jumlah komponen yang tampil di breakdown modal.
+   * Sebelumnya total dihitung dari komponen mentah lalu dibulatkan, jadi
+   * 18,9+22,2+18,4+0 = 59,5 tapi total tampil 60 (kasus WOO di QA
+   * 10 Des 23:26 WIB). */
+  var surgeR = Math.round(surge * 10) / 10;
+  var momentumR = Math.round(momentum * 10) / 10;
+  var turnoverR = Math.round(turnoverScore * 10) / 10;
+  total = clamp(surgeR + momentumR + turnoverR + trendingScore, 0, 100);
+  total = Math.round(total * 10) / 10;
   return {
-    total: Math.round(total * 10) / 10,
-    surge: Math.round(surge * 10) / 10,
-    momentum: Math.round(momentum * 10) / 10,
-    turnover: Math.round(turnoverScore * 10) / 10,
+    total: total,
+    surge: surgeR,
+    momentum: momentumR,
+    turnover: turnoverR,
     trending: trendingScore,
     surgeRatio: surgeRatio === null ? null : Math.round(surgeRatio * 100) / 100,
     turnoverRatio: Math.round(turnover * 1000) / 1000,
@@ -322,58 +331,6 @@ function missingTopIds(rows, chartAvg, n) {
 
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
-/* Ambil chart bertahap untuk token teratas, SEQUENTIAL + jeda (bukan
- * paralel) — 250 request sekaligus / 2 worker paralel adalah yang memicu
- * rate-limit CoinGecko di QA sebelumnya. Hasil disimpan di state.chartAvg
- * agar buildRows() bisa menghitung skor nyata — dan TIDAK hilang saat
- * buildRows() dipanggil ulang. onProgress dipanggil tiap chart selesai
- * (berhasil/gagal) agar tabel di-render ulang secara progresif. */
-async function enrichWithCharts(rows, onProgress) {
-  var attempted = {};
-  var attempts = 0;
-  async function fetchOne(id) {
-    if (attempted[id] || attempts >= MAX_CHART_ATTEMPTS) return;
-    attempted[id] = true;
-    attempts++;
-    try {
-      var chart = await loadChart(id);
-      var avg = avgDailyVolume(chart.total_volumes);
-      if (avg) state.chartAvg[id] = avg;
-    } catch (e) {
-      /* Chart gagal/rate-limit: tidak ada data chart -> skor tetap
-       * proksi turnover + label estimasi. Penanda gagal sudah di-cache
-       * di loadChart, jadi tidak ditembak ulang dalam 10 menit. */
-    }
-    if (onProgress) onProgress();
-  }
-  /* Pass 1: 15 teratas berdasarkan skor proksi, sequential + jeda. */
-  var top = rows.slice(0, MAX_CHART_TOKENS);
-  for (var i = 0; i < top.length; i++) {
-    if (attempts >= MAX_CHART_ATTEMPTS) break;
-    await fetchOne(top[i].coin.id);
-    if (i < top.length - 1) await sleep(CHART_DELAY_MS);
-  }
-  /* Pass 2 (LOOP): skor nyata bisa mengubah peringkat — token yang tadinya
-   * di luar 15 besar bisa masuk 10 besar, dan sebaliknya. Satu ronde tidak
-   * cukup: di smoke test live, dogwifcoin + official-trump diambil di pass 2
-   * lalu skor nyata mereka turun keluar dari 10 besar, sehingga
-   * societe-generale-forge-eurcv naik ke #9 tanpa chart (9/10). Maka:
-   * selama masih ada token 10 besar tanpa chart DAN masih ada budget,
-   * ambil chart untuk yang pertama, lalu peringkatkan ulang — sampai 10
-   * besar lengkap ber-chart atau budget habis. Token yang sudah dicoba
-   * dan gagal tidak diulang (filter attempted) supaya loop tidak berputar
-   * di tempat. */
-  while (attempts < MAX_CHART_ATTEMPTS) {
-    buildRows();
-    var missing = missingTopIds(state.rows, state.chartAvg, 10).filter(function (id) {
-      return !attempted[id];
-    });
-    if (!missing.length) break;
-    await sleep(CHART_DELAY_MS);
-    await fetchOne(missing[0]);
-  }
-}
-
 /* ---------------- Browser-only: state + render ---------------- */
 
 if (isBrowser) {
@@ -440,6 +397,69 @@ if (isBrowser) {
     return rows;
   }
 
+  /* Ambil chart bertahap untuk token teratas, SEQUENTIAL + jeda (bukan
+   * paralel) — 250 request sekaligus / 2 worker paralel adalah yang memicu
+   * rate-limit CoinGecko di QA sebelumnya. Hasil disimpan di state.chartAvg
+   * agar buildRows() bisa menghitung skor nyata — dan TIDAK hilang saat
+   * buildRows() dipanggil ulang. onProgress dipanggil tiap chart selesai
+   * (berhasil/gagal) agar tabel di-render ulang secara progresif.
+   *
+   * FUNGSI INI HARUS DI DALAM blok if (isBrowser): pass 2 memanggil
+   * buildRows(), dan di 'use strict' deklarasi fungsi di dalam blok hanya
+   * berlaku di dalam blok (block-scoped). Saat fungsi ini didefinisikan di
+   * luar blok (commit 7a0beff), pass 2 melempar
+   * "ReferenceError: buildRows is not defined" di browser sungguhan,
+   * menggagalkan seluruh refresh dan menampilkan banner "Gagal memuat
+   * data baru" padahal data pasar sudah berhasil dimuat. Tes Node tidak
+   * menangkapnya karena blok isBrowser tidak pernah dieksekusi di Node
+   * dan test-live.js hanya mencerminkan logika ini dengan buildRows
+   * lokal sendiri. Lihat test-page-load.js (tes regresi load-halaman). */
+  async function enrichWithCharts(rows, onProgress) {
+    var attempted = {};
+    var attempts = 0;
+    async function fetchOne(id) {
+      if (attempted[id] || attempts >= MAX_CHART_ATTEMPTS) return;
+      attempted[id] = true;
+      attempts++;
+      try {
+        var chart = await loadChart(id);
+        var avg = avgDailyVolume(chart.total_volumes);
+        if (avg) state.chartAvg[id] = avg;
+      } catch (e) {
+        /* Chart gagal/rate-limit: tidak ada data chart -> skor tetap
+         * proksi turnover + label estimasi. Penanda gagal sudah di-cache
+         * di loadChart, jadi tidak ditembak ulang dalam 10 menit. */
+      }
+      if (onProgress) onProgress();
+    }
+    /* Pass 1: 15 teratas berdasarkan skor proksi, sequential + jeda. */
+    var top = rows.slice(0, MAX_CHART_TOKENS);
+    for (var i = 0; i < top.length; i++) {
+      if (attempts >= MAX_CHART_ATTEMPTS) break;
+      await fetchOne(top[i].coin.id);
+      if (i < top.length - 1) await sleep(CHART_DELAY_MS);
+    }
+    /* Pass 2 (LOOP): skor nyata bisa mengubah peringkat — token yang tadinya
+     * di luar 15 besar bisa masuk 10 besar, dan sebaliknya. Satu ronde tidak
+     * cukup: di smoke test live, dogwifcoin + official-trump diambil di pass 2
+     * lalu skor nyata mereka turun keluar dari 10 besar, sehingga
+     * societe-generale-forge-eurcv naik ke #9 tanpa chart (9/10). Maka:
+     * selama masih ada token 10 besar tanpa chart DAN masih ada budget,
+     * ambil chart untuk yang pertama, lalu peringkatkan ulang — sampai 10
+     * besar lengkap ber-chart atau budget habis. Token yang sudah dicoba
+     * dan gagal tidak diulang (filter attempted) supaya loop tidak berputar
+     * di tempat. */
+    while (attempts < MAX_CHART_ATTEMPTS) {
+      buildRows();
+      var missing = missingTopIds(state.rows, state.chartAvg, 10).filter(function (id) {
+        return !attempted[id];
+      });
+      if (!missing.length) break;
+      await sleep(CHART_DELAY_MS);
+      await fetchOne(missing[0]);
+    }
+  }
+
   function renderTable() {
     var tbody = $('tbody');
     var rows = state.rows;
@@ -503,7 +523,16 @@ if (isBrowser) {
     var c = row.coin, s = row.score;
     $('modal-title').innerHTML = '<img src="' + esc(c.image) + '" alt="" onerror="this.style.visibility=\'hidden\'">' + esc(c.name) + ' (' + esc(c.symbol.toUpperCase()) + ')';
     $('modal-sub').textContent = 'Rank #' + c.market_cap_rank + ' · CoinGecko ID: ' + c.id +
-      (s.estimated ? ' · Skor surge = estimasi (proksi turnover, chart 7 hari tidak tersedia)' : ' · Skor surge dari data chart 7 hari');
+      (s.estimated ? ' · Skor surge = estimasi (proksi turnover — data volume 7 hari tidak tersedia)' : ' · Skor surge dari data chart 7 hari');
+    /* Sparkline harga 7 hari berasal dari payload /coins/markets (selalu
+     * ada bila API mengembalikannya), SEMENTARA rasio surge butuh data
+     * volume dari /market_chart yang terpisah — keduanya bisa berbeda
+     * ketersediaannya. Sebelumnya teks modal menulis "chart 7 hari tidak
+     * tersedia" padahal sparkline tergambar jelas (kasus BABYDOGE di QA
+     * 10 Des 23:26 WIB). Kini dibedakan secara eksplisit. */
+    $('spark-note').textContent = s.estimated
+      ? 'Sparkline harga di atas tersedia dari data pasar; yang tidak tersedia adalah data volume 7 hari untuk menghitung rasio surge.'
+      : '';
     $('modal-kv').innerHTML =
       '<div><span>Harga</span><strong>' + fmtPrice(c.current_price) + '</strong></div>' +
       '<div><span>Perubahan 24j</span><strong class="' + (num(c.price_change_percentage_24h_in_currency) >= 0 ? 'pos' : 'neg') + '">' + fmtPct(c.price_change_percentage_24h_in_currency) + '</strong></div>' +
@@ -572,6 +601,9 @@ if (isBrowser) {
     btn.textContent = 'Memuat…';
     hideBanner();
     $('loading').style.display = 'block';
+    /* Fase 1 — load markets + trending + render awal. HANYA fase ini yang
+     * boleh menampilkan "Gagal memuat data baru" dan memicu jeda paksa. */
+    var loaded = false;
     try {
       /* force=true: lewati cache markets (fetch segar). Cache lama TIDAK
        * dihapus — bila fetch gagal, data lama tetap jadi fallback. */
@@ -588,15 +620,7 @@ if (isBrowser) {
       if (mk.fromCache) {
         showBanner('info', 'Menampilkan data cache dari ' + fmtWIB(new Date(mk.ts)) + '. Tekan Refresh untuk data terbaru.');
       }
-      /* Perkaya token teratas dengan chart 7 hari nyata (pass 1: 15 teratas
-       * by skor proksi; pass 2: tutup kekurangan di 10 besar setelah
-       * re-ranking), render progresif tiap chart selesai — lalu render
-       * ulang final. buildRows() memakai state.chartAvg, jadi skor nyata
-       * TIDAK hilang. */
-      await enrichWithCharts(state.rows, function () { buildRows(); renderTable(); });
-      buildRows();
-      renderTable();
-      updateMeta();
+      loaded = true;
     } catch (e) {
       $('loading').style.display = 'none';
       /* Tabel TIDAK dikosongkan: data terakhir tetap tampil, dan pesan
@@ -626,12 +650,30 @@ if (isBrowser) {
       }
       /* Jeda paksa supaya refresh berurutan tidak memicu rate-limit lagi. */
       setRefreshCooldown(e && e.status === 429 ? REFRESH_COOLDOWN_429_MS : REFRESH_COOLDOWN_ERR_MS);
-    } finally {
-      state.loading = false;
-      if (Date.now() >= state.cooldownUntil) {
-        btn.disabled = false;
-        btn.textContent = 'Refresh';
+    }
+    /* Fase 2 — enrichment chart 7 hari (pass 1 + pass 2 loop, render
+     * progresif). SENGAJA di try/catch sendiri: gagalnya chart (atau bug
+     * di dalamnya) TIDAK BOLEH dilaporkan sebagai "gagal memuat data baru"
+     * — data pasar di fase 1 sudah segar — dan tidak boleh memicu jeda
+     * paksa atau mengunci tombol Refresh. Regresi 10 Des 23:26 WIB:
+     * ReferenceError dari pass 2 lolos ke catch fase 1, menampilkan
+     * banner gagal-muat + cooldown 30 dtk padahal markets sudah termuat. */
+    if (loaded) {
+      btn.textContent = 'Memuat chart…';
+      try {
+        await enrichWithCharts(state.rows, function () { buildRows(); renderTable(); });
+        buildRows();
+        renderTable();
+        updateMeta();
+      } catch (e) {
+        showBanner('warn', 'Data terbaru berhasil dimuat, tapi chart 7 hari gagal diperbarui (' +
+          esc(e.message) + '). Skor yang terdampak memakai estimasi.');
       }
+    }
+    state.loading = false;
+    if (Date.now() >= state.cooldownUntil) {
+      btn.disabled = false;
+      btn.textContent = 'Refresh';
     }
   }
 

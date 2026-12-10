@@ -74,6 +74,11 @@ karena tidak bisa dibuktikan berada di luar top-50.
   kuadrat, penuh pada turnover ≥ 0,5.
 - **Trending — maks 15.** 15 poin bila token ada di `/search/trending`, 0 bila tidak.
 
+**Total = jumlah komponen yang ditampilkan.** Tiap komponen dibulatkan ke
+1 desimal dulu, baru dijumlahkan — supaya total di breakdown modal selalu
+sama persis dengan jumlah komponennya (regresi QA 10 Des 23:26 WIB: WOO
+tampil 18,9+22,2+18,4+0 = 59,5 tapi total 60).
+
 **Bila `market_chart` gagal / rate-limit:** komponen surge memakai proksi
 turnover (dibatasi 24 dari 40 poin) dan skor ditandai **"estimasi"** di tabel
 dan di modal detail — tidak berpura-pura presisi.
@@ -144,6 +149,38 @@ gagal, supaya tidak memborbardir CoinGecko.
 - **Belum terverifikasi:** render pasca-perbaikan di browser sungguhan
   (browser lokal VM tidak bisa membuka situs live) — akan dicek lagi lewat
   demo live di browser setelah redeploy.
+- **REGRESI KRITIS — `buildRows is not defined` (10 Des 2026, ~23:32 WIB,
+  commit 7a0beff):** QA browser menemukan banner kuning sejak load awal —
+  "Gagal memuat data baru dari CoinGecko (buildRows is not defined)" —
+  semua data yang tampil adalah cache, tombol Refresh macet di cooldown,
+  enrichment 10 besar berhenti di 2/10. **Akar masalah:** `enrichWithCharts()`
+  didefinisikan di luar blok `if (isBrowser)` tapi pass 2-nya memanggil
+  `buildRows()` yang dideklarasikan DI DALAM blok itu — di `'use strict'`,
+  deklarasi fungsi dalam blok hanya berlaku di dalam blok (block-scoped),
+  jadi di halaman nyata namanya tidak terdefinisi. Tes Node tidak
+  menangkapnya: `test.js` hanya memanggil fungsi murni yang diekspor (blok
+  `isBrowser` tidak pernah dieksekusi di Node) dan `test-live.js` hanya
+  MENCERMINKAN logika enrichment dengan `buildRows` lokal sendiri — keduanya
+  tidak pernah mengeksekusi jalur init halaman yang sebenarnya.
+  **Perbaikan:** (1) `enrichWithCharts()` dipindah ke DALAM blok
+  `if (isBrowser)`; (2) `refresh()` dipecah jadi dua fase — gagalnya
+  enrichment kini ditangani sendiri (banner "Data terbaru berhasil dimuat,
+  tapi chart 7 hari gagal diperbarui…", tanpa jeda paksa) dan tidak bisa
+  lagi menyamar sebagai "gagal memuat data baru"; tombol menunjukkan
+  "Memuat chart…" selama enrichment; (3) teks modal dibedakan — sparkline
+  harga 7 hari (dari payload markets) vs data volume 7 hari (dari
+  `/market_chart`) — kasus BABYDOGE yang sparkline-nya tergambar tapi
+  teksnya "chart 7 hari tidak tersedia"; (4) kolom Harga dilebarkan
+  96px → 150px supaya `$0.000000000211` tidak terpotong jadi
+  "$0.00000…"; (5) total skor = jumlah komponen yang dibulatkan (WOO
+  59,5 vs 60). **Tes regresi baru `test-page-load.js`** (jsdom): memuat
+  `index.html` + `app.js` yang sesungguhnya, mock fetch CoinGecko, dan
+  menegaskan jalur init selesai tanpa ReferenceError, banner tidak
+  mengklaim gagal muat, tombol Refresh kembali normal, 10 besar selesai
+  ber-chart nyata, dan teks modal konsisten. Tes ini **GAGAL di kode
+  7a0beff** (banner `buildRows is not defined` + tombol macet di cooldown)
+  dan **16/16 LOLOS** setelah perbaikan. `node test.js` **50/50** (termasuk
+  invarian total = jumlah komponen, sweep 30 token sintetis).
 - **Perbaikan cakupan chart 7 hari (10 Des 2026, ~23:24 WIB):** QA browser
   23:11–23:14 WIB menemukan hanya 2 dari 10 besar ber-chart nyata (WOO,
   Sushi); 8 lainnya "estimasi". Akar masalah: request chart paralel +
@@ -176,6 +213,9 @@ gagal, supaya tidak memborbardir CoinGecko.
 - `qa-screenshots/demo-main-01.png` dan `qa-screenshots/demo-modal-01.png`:
   tangkapan QA browser 10 Des 2026 **sebelum perbaikan** (bukti masalah #3 —
   tabel terpotong di "MARKET CAP" — dan tampilan modal).
+- `qa-screenshots/demo-error-buildrows-01.png`: tangkapan QA browser 10 Des
+  2026 23:26 WIB — bukti regresi `buildRows is not defined` (banner kuning,
+  semua data cache, enrichment macet di 2/10).
   Tidak ada screenshot yang difabrikasi.
 
 ## Struktur repo
@@ -184,8 +224,10 @@ gagal, supaya tidak memborbardir CoinGecko.
 index.html      — struktur halaman + legenda rumus
 app.js          — fetch CoinGecko, logika skor (fungsi murni, bisa dites di Node), render, filter, modal
 styles.css      — tema gelap, responsif, layout tabel tetap
-test.js         — tes regresi Node (node test.js), 46 cek: rumus skor, fmtUSD, fmtPrice, filter, sinyal, cakupan chart
+test.js         — tes regresi Node (node test.js), 50 cek: rumus skor, fmtUSD, fmtPrice, filter, sinyal, cakupan chart, invarian total = jumlah komponen
 test-live.js    — smoke test LIVE terhadap API CoinGecko nyata (node test-live.js, ~1-2 menit): berapa dari 10 teratas yang ber-chart nyata; keluar 0 bila 10/10
+test-page-load.js — tes regresi LOAD-HALAMAN (node test-page-load.js): memuat index.html + app.js asli ke jsdom dengan mock fetch, menegaskan jalur init selesai tanpa ReferenceError + 10 besar ber-chart nyata; butuh jsdom: npm install --prefix .test-harness jsdom
+.test-harness/  — package.json + lock jsdom (devDependency tes saja, bukan bagian produk); node_modules/ tidak ikut commit
 README.md       — dokumen ini
 submit-draft.md — draf submisi hackathon
 qa-screenshots/ — tangkapan QA browser (pra-perbaikan, bukti)

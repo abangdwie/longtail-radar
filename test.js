@@ -42,9 +42,35 @@ check('skor nyata: total 0-100, bukan NaN', Number.isFinite(real.total) && real.
 var ratio3 = m.computeScore(coin, 10000000, false); // rasio ~3.9x
 check('rasio >=3x -> surge penuh 40', ratio3.surge === 40, String(ratio3.surge));
 
+/* --- #8: total skor = jumlah komponen yang DITAMPILKAN (pembulatan) ---
+ * Regresi kasus WOO di QA browser 10 Des 23:26 WIB: komponen tampil
+ * 18,9+22,2+18,4+0 = 59,5 tapi total tampil 60, karena total dihitung
+ * dari komponen mentah lalu dibulatkan. Kini komponen dibulatkan dulu
+ * baru dijumlahkan, jadi total selalu sama dengan jumlah komponennya. */
+function sumParts(s) { return Math.round((s.surge + s.momentum + s.turnover + s.trending) * 10) / 10; }
+check('total = jumlah komponen (kasus nyata FIGHT)', real.total === sumParts(real),
+  real.total + ' vs ' + sumParts(real));
+check('total = jumlah komponen (kasus rasio >=3x)', ratio3.total === sumParts(ratio3),
+  ratio3.total + ' vs ' + sumParts(ratio3));
+var sweepBad = 0;
+for (var i = 0; i < 30; i++) {
+  var c2 = {
+    id: 's' + i, market_cap_rank: 100 + i, market_cap: 2000000 + i * 333333,
+    total_volume: 100000 + i * 97777, current_price: 0.001 + i * 0.0007,
+    price_change_percentage_7d_in_currency: -15 + i * 3,
+    price_change_percentage_24h_in_currency: -5 + i,
+    market_cap_change_percentage_24h: -8 + i
+  };
+  var s2 = m.computeScore(c2, (i % 3 === 0 ? null : 80000 + i * 5000), i % 2 === 0);
+  if (s2.total !== sumParts(s2)) sweepBad++;
+}
+check('total = jumlah komponen (sweep 30 token sintetis)', sweepBad === 0, sweepBad + ' tidak cocok');
+
 /* Proksi hanya bila chart memang tidak ada — dan dibatasi 24/40. */
 var proxy = m.computeScore(coin, null, false);
 check('tanpa chart: estimated=true', proxy.estimated === true, String(proxy.estimated));
+check('total = jumlah komponen (kasus proksi)', proxy.total === sumParts(proxy),
+  proxy.total + ' vs ' + sumParts(proxy));
 check('tanpa chart: surge <= 24 (proksi dibatasi)', proxy.surge <= 24, String(proxy.surge));
 check('tanpa chart: surgeRatio null', proxy.surgeRatio === null, String(proxy.surgeRatio));
 check('avgDailyVolume [] -> null', m.avgDailyVolume([]) === null, String(m.avgDailyVolume([])));
