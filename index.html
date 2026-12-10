@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Longtail Radar — Quiet Movers on Solana</title>
+<meta name="description" content="Quiet movers di ekosistem Solana — token kecil yang diam-diam menguat. Data: CoinGecko API.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>Longtail <span>Radar</span></h1>
+    <p class="tagline">Quiet movers di ekosistem Solana — token kecil yang diam-diam menguat.</p>
+    <div class="meta-line">
+      <span>Data: <strong>CoinGecko API</strong></span>
+      <span class="dot">•</span>
+      <span>Terakhir diperbarui: <strong id="last-updated">—</strong></span>
+      <span class="dot">•</span>
+      <span>Cache 5 menit</span>
+      <span class="dot">•</span>
+      <button id="btn-refresh" class="primary" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <details class="formula">
+    <summary>Bagaimana Skor Quiet Momentum (0–100) dihitung?</summary>
+    <ul>
+      <li><strong>Volume surge — maks 40.</strong> Rasio = volume 24j / rata-rata volume harian 7 hari
+        (dari <code>/coins/{id}/market_chart?days=7</code>, array <code>total_volumes</code>).
+        Rasio ≥ 3x = 40 poin penuh; di bawah itu skala log: <code>40 × log(rasio) / log(3)</code>; rasio ≤ 1x = 0.
+        Bila chart gagal / rate-limit, dipakai proksi turnover (dibatasi 24 poin) dan skor ditandai
+        <span class="est-note"><strong>estimasi</strong></span> — bukan angka presisi.</li>
+      <li><strong>Momentum — maks 25.</strong> Perubahan harga 7d (maks 15, dipetakan dari −20% s.d. +50%)
+        + perubahan market cap 24j (maks 10, dipetakan dari −10% s.d. +20%).</li>
+      <li><strong>Turnover / likuiditas — maks 20.</strong> <code>total_volume / market_cap</code>,
+        skala akar kuadrat, penuh pada turnover ≥ 0,5.</li>
+      <li><strong>Trending — maks 15.</strong> 15 poin bila token ada di daftar <code>/search/trending</code> CoinGecko, 0 bila tidak.</li>
+    </ul>
+    <p style="margin-bottom:0">Daftar ini hanya berisi token ekosistem Solana <strong>di luar top-50</strong>
+      (<code>market_cap_rank &gt; 50</code>), market cap ≥ $1.000.000, volume 24j ≥ $50.000,
+      tanpa stablecoin &amp; wrapped. Skor bukan saran investasi — ini radar, bukan rekomendasi beli.</p>
+  </details>
+
+  <div class="filters" id="filters">
+    <label>Market cap min (USD)
+      <input id="f-min-mcap" type="number" min="0" step="100000" value="1000000">
+    </label>
+    <label>Market cap maks (USD, kosong = tanpa batas)
+      <input id="f-max-mcap" type="number" min="0" step="100000" placeholder="tanpa batas">
+    </label>
+    <label>Volume 24j min (USD)
+      <input id="f-min-vol" type="number" min="0" step="10000" value="50000">
+    </label>
+    <label>Urutkan
+      <select id="f-sort">
+        <option value="score" selected>Skor Quiet Momentum</option>
+        <option value="volume">Volume 24j</option>
+        <option value="mcap">Market Cap</option>
+        <option value="change7d">Perubahan 7d</option>
+      </select>
+    </label>
+    <button id="btn-apply" type="button">Terapkan</button>
+  </div>
+
+  <div id="banner" class="banner" role="alert"></div>
+  <div id="loading" class="loading">Memuat data CoinGecko…</div>
+  <p id="count-line" class="count-line"></p>
+
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>Token</th><th>Harga</th><th>Market Cap</th>
+          <th>Volume 24j</th><th>7d %</th><th>Skor Quiet Momentum</th><th>Sinyal</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+  <p id="empty" class="empty" style="display:none">Tidak ada token yang memenuhi filter. Longgarkan market cap / volume minimum.</p>
+  <p style="color:var(--muted);font-size:13px">Klik baris token untuk detail, sparkline 7 hari, dan breakdown skor.</p>
+
+  <footer>
+    Longtail Radar — proyek hackathon Long Tail (Superteam Earn × CoinGecko API), track Analytics.
+    Data oleh <a href="https://www.coingecko.com/" target="_blank" rel="noopener">CoinGecko</a>.
+    Bukan saran investasi. Dibangun oleh Dwi Prasetyo (calmlet), solo.
+  </footer>
+</div>
+
+<div id="modal" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div class="modal">
+    <button id="modal-close" class="close" type="button" aria-label="Tutup">✕</button>
+    <h2 id="modal-title"></h2>
+    <p id="modal-sub" class="sub"></p>
+    <canvas id="spark" class="spark"></canvas>
+    <p style="color:var(--muted);font-size:12px;margin:0">Sparkline harga 7 hari (dari CoinGecko).</p>
+    <div id="modal-kv" class="kv"></div>
+    <div id="modal-breakdown" class="breakdown"></div>
+    <p style="margin-top:16px"><a id="modal-link" href="#" target="_blank" rel="noopener">Lihat di CoinGecko ↗</a></p>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
