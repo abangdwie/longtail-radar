@@ -12,6 +12,13 @@ var CACHE_TTL_MS = 5 * 60 * 1000;      // markets + trending: 5 menit
 var CHART_TTL_MS = 10 * 60 * 1000;     // market_chart per token: 10 menit
 var MAX_CHART_TOKENS = 10;             // hanya 10 token teratas yang diambil chart-nya
 var CHART_CONCURRENCY = 2;
+var REFRESH_COOLDOWN_429_MS = 60 * 1000;  // jeda paksa setelah rate-limit 429
+var REFRESH_COOLDOWN_ERR_MS = 30 * 1000;  // jeda paksa setelah error lain
+
+/* Satu-satunya sumber kebenaran untuk filter default. Nilai-nilai ini
+ * ditulis ke input saat first load (syncFilterInputs) agar yang tampil
+ * di layar SELALU sama dengan yang diterapkan. */
+var DEFAULT_FILTERS = { minMcap: 1000000, maxMcap: null, minVol: 50000, sort: 'score' };
 
 /* Stablecoin & wrapped yang dikecualikan dari daftar Quiet Movers. */
 var EXCLUDED_IDS = new Set([
@@ -138,12 +145,16 @@ function sortCoins(rows, key) {
 
 /* ---------------- Formatting ---------------- */
 
+/* Satu format untuk semua nilai USD besar (standar kripto, sama seperti
+ * tampilan CoinGecko sendiri): T = triliun, B = miliar (billion),
+ * M = juta (million), K = ribu. Satu sistem, tanpa "jt" vs "M" yang ambigu. */
 function fmtUSD(v) {
   v = num(v);
   if (v === 0) return '$0';
-  if (v >= 1e9) return '$' + (v / 1e9).toFixed(2) + ' M';
-  if (v >= 1e6) return '$' + (v / 1e6).toFixed(2) + ' jt';
-  if (v >= 1e3) return '$' + (v / 1e3).toFixed(1) + ' rb';
+  if (v >= 1e12) return '$' + (v / 1e12).toFixed(2) + 'T';
+  if (v >= 1e9) return '$' + (v / 1e9).toFixed(2) + 'B';
+  if (v >= 1e6) return '$' + (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return '$' + (v / 1e3).toFixed(1) + 'K';
   if (v >= 1) return '$' + v.toFixed(2);
   if (v > 0) return '$' + v.toFixed(6);
   return '$' + v.toFixed(2);
@@ -175,13 +186,18 @@ function esc(s) {
 
 var isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined';
 
+/* Cache localStorage dengan stempel waktu. Mengembalikan { data, ts }
+ * atau null bila tidak ada / kedaluwarsa. Stempel waktu dipakai agar
+ * "Terakhir diperbarui" dan pesan error selalu menunjukkan umur data
+ * yang sebenarnya — bukan waktu halaman dimuat. */
 function cacheGet(key, ttlMs) {
   try {
     var raw = localStorage.getItem(key);
     if (!raw) return null;
     var item = JSON.parse(raw);
-    if (!item || Date.now() - item.ts > ttlMs) return null;
-    return item.data;
+    if (!item || typeof item.ts !== 'number') return null;
+    if (Date.now() - item.ts > ttlMs) return null;
+    return { data: item.data, ts: item.ts };
   } catch (e) { return null; }
 }
 function cacheSet(key, data) {
@@ -201,21 +217,26 @@ async function fetchJSON(url) {
   return res.json();
 }
 
-async function loadMarkets() {
-  var cached = cacheGet(CACHE_KEY, CACHE_TTL_MS);
-  if (cached) return { data: cached, fromCache: true };
+/* useCache=false = paksa fetch segar (tombol Refresh). Cache LAMA TIDAK
+ * PERNAH dihapus sebelum fetch berhasil — bila fetch baru gagal, data
+ * lama tetap bisa ditampilkan sebagai fallback yang akurat. */
+async function loadMarkets(useCache) {
+  if (useCache !== false) {
+    var cached = cacheGet(CACHE_KEY, CACHE_TTL_MS);
+    if (cached) return { data: cached.data, fromCache: true, ts: cached.ts };
+  }
   var url = API_BASE + '/coins/markets?vs_currency=usd&category=solana-ecosystem' +
     '&order=market_cap_desc&per_page=250&page=1&sparkline=true' +
     '&price_change_percentage=24h,7d';
   var data = await fetchJSON(url);
   if (!Array.isArray(data)) throw new Error('Respons CoinGecko tidak terduga (bukan array).');
   cacheSet(CACHE_KEY, data);
-  return { data: data, fromCache: false };
+  return { data: data, fromCache: false, ts: Date.now() };
 }
 
 async function loadTrending() {
   var cached = cacheGet(TREND_KEY, CACHE_TTL_MS);
-  if (cached) return cached;
+  if (cached) return cached.data;
   try {
     var data = await fetchJSON(API_BASE + '/search/trending');
     var ids = (data.coins || []).map(function (c) { return c.item && c.item.id; }).filter(Boolean);
@@ -230,14 +251,29 @@ async function loadTrending() {
 async function loadChart(id) {
   var key = CHART_PREFIX + id;
   var cached = cacheGet(key, CHART_TTL_MS);
-  if (cached) return cached;
-  var data = await fetchJSON(API_BASE + '/coins/' + encodeURIComponent(id) +
-    '/market_chart?vs_currency=usd&days=7');
+  if (cached) {
+    if (cached.data && cached.data.failed) {
+      throw new Error('Chart ' + id + ' gagal sebelumnya (rate-limit), dicoba lagi setelah cache 10 menit habis.');
+    }
+    return cached.data;
+  }
+  try {
+    var data = await fetchJSON(API_BASE + '/coins/' + encodeURIComponent(id) +
+      '/market_chart?vs_currency=usd&days=7');
+  } catch (e) {
+    /* Jangan tembak ulang endpoint yang sama tiap refresh — simpan penanda
+     * gagal selama TTL chart, supaya skor jatuh ke proksi + label estimasi
+     * tanpa memborbardir CoinGecko. */
+    cacheSet(key, { failed: true });
+    throw e;
+  }
   cacheSet(key, data);
   return data;
 }
 
-/* Ambil chart bertahap untuk N token teratas, concurrency kecil + jeda. */
+/* Ambil chart bertahap untuk N token teratas, concurrency kecil + jeda.
+ * Hasil disimpan di state.chartAvg agar buildRows() bisa menghitung skor
+ * nyata — dan TIDAK hilang saat buildRows() dipanggil ulang. */
 async function enrichWithCharts(rows, onProgress) {
   var top = rows.slice(0, MAX_CHART_TOKENS);
   var queue = top.slice();
@@ -248,11 +284,12 @@ async function enrichWithCharts(rows, onProgress) {
         var row = queue.shift();
         try {
           var chart = await loadChart(row.coin.id);
-          row.score = computeScore(row.coin, avgDailyVolume(chart.total_volumes), row.isTrending);
+          var avg = avgDailyVolume(chart.total_volumes);
+          if (avg) state.chartAvg[row.coin.id] = avg;
         } catch (e) {
-          /* Chart gagal/rate-limit: skor tetap proksi turnover + label estimasi. */
-          row.score = computeScore(row.coin, null, row.isTrending);
-          row.chartFailed = true;
+          /* Chart gagal/rate-limit: tidak ada data chart -> skor tetap
+           * proksi turnover + label estimasi. Penanda gagal sudah di-cache
+           * di loadChart, jadi tidak ditembak ulang dalam 10 menit. */
         }
         if (onProgress) onProgress();
         await new Promise(function (r) { setTimeout(r, 1200); });
@@ -267,8 +304,16 @@ async function enrichWithCharts(rows, onProgress) {
 if (isBrowser) {
   var state = {
     coins: [], trending: new Set(), rows: [],
-    filters: { minMcap: 1000000, maxMcap: null, minVol: 50000, sort: 'score' },
-    lastUpdated: null, usedCache: false, loading: false
+    filters: { minMcap: DEFAULT_FILTERS.minMcap, maxMcap: DEFAULT_FILTERS.maxMcap,
+               minVol: DEFAULT_FILTERS.minVol, sort: DEFAULT_FILTERS.sort },
+    /* chartAvg: id -> rata-rata volume harian 7 hari (angka) dari market_chart
+     * nyata. Disimpan terpisah dari rows agar tidak hilang saat buildRows()
+     * membuat ulang baris. Token yang tidak ada di sini memakai proksi. */
+    chartAvg: {},
+    /* dataTs: stempel waktu data yang sedang ditampilkan (bukan waktu muat
+     * halaman) — dipakai "Terakhir diperbarui" dan pesan error. */
+    dataTs: null, usedCache: false, loading: false,
+    cooldownUntil: 0
   };
 
   var $ = function (id) { return document.getElementById(id); };
@@ -285,20 +330,33 @@ if (isBrowser) {
     var maxMcap = parseFloat($('f-max-mcap').value);
     var minVol = parseFloat($('f-min-vol').value);
     state.filters = {
-      minMcap: Number.isFinite(minMcap) ? minMcap : 1000000,
-      maxMcap: Number.isFinite(maxMcap) ? maxMcap : null,
-      minVol: Number.isFinite(minVol) ? minVol : 50000,
-      sort: $('f-sort').value || 'score'
+      minMcap: Number.isFinite(minMcap) ? minMcap : DEFAULT_FILTERS.minMcap,
+      maxMcap: Number.isFinite(maxMcap) ? maxMcap : DEFAULT_FILTERS.maxMcap,
+      minVol: Number.isFinite(minVol) ? minVol : DEFAULT_FILTERS.minVol,
+      sort: $('f-sort').value || DEFAULT_FILTERS.sort
     };
+  }
+
+  /* Tulis state.filters ke input — dipanggil saat first load agar nilai
+   * yang TAMPIL selalu sama dengan nilai yang DITERAPKAN, sekalipun
+   * browser mengembalikan nilai input lama (autofill/restore). */
+  function syncFilterInputs() {
+    $('f-min-mcap').value = state.filters.minMcap;
+    $('f-max-mcap').value = state.filters.maxMcap == null ? '' : state.filters.maxMcap;
+    $('f-min-vol').value = state.filters.minVol;
+    $('f-sort').value = state.filters.sort;
   }
 
   function buildRows() {
     var filtered = filterCoins(state.coins, state.filters);
     var rows = filtered.map(function (c) {
+      /* Skor nyata bila chart 7 hari token ini sudah diambil; bila belum
+       * (di luar top-10 atau chart gagal) -> proksi + label estimasi. */
+      var avg = state.chartAvg[c.id];
       return {
         coin: c,
         isTrending: state.trending.has(c.id),
-        score: computeScore(c, null, state.trending.has(c.id)), // proksi dulu
+        score: computeScore(c, (typeof avg === 'number' ? avg : null), state.trending.has(c.id)),
         chartFailed: false
       };
     });
@@ -329,7 +387,7 @@ if (isBrowser) {
       return '<tr data-id="' + esc(c.id) + '">' +
         '<td>' + (i + 1) + '</td>' +
         '<td><div class="token-cell"><img src="' + esc(c.image) + '" alt="" loading="lazy" onerror="this.style.visibility=\'hidden\'">' +
-        '<span><span class="name">' + esc(c.name) + '</span><br><span class="sym">' + esc(c.symbol) + ' · #' + c.market_cap_rank + '</span></span></div></td>' +
+        '<span><span class="name" title="' + esc(c.name) + '">' + esc(c.name) + '</span><br><span class="sym">' + esc(c.symbol) + ' · #' + c.market_cap_rank + '</span></span></div></td>' +
         '<td>' + fmtPrice(c.current_price) + '</td>' +
         '<td>' + fmtUSD(c.market_cap) + '</td>' +
         '<td>' + fmtUSD(c.total_volume) + '</td>' +
@@ -401,26 +459,51 @@ if (isBrowser) {
   function closeDetail() { $('modal').classList.remove('open'); }
 
   function updateMeta() {
-    $('last-updated').textContent = state.lastUpdated
-      ? fmtWIB(state.lastUpdated) + (state.usedCache ? ' (dari cache)' : '')
+    $('last-updated').textContent = state.dataTs
+      ? fmtWIB(new Date(state.dataTs)) + (state.usedCache ? ' (dari cache)' : '')
       : '—';
+  }
+
+  var refreshCooldownTimer = null;
+
+  /* Nonaktifkan tombol Refresh selama jeda paksa setelah fetch gagal,
+   * dengan hitung mundur — supaya pengguna tidak menembak CoinGecko
+   * berulang kali saat sedang rate-limit. */
+  function setRefreshCooldown(ms) {
+    var btn = $('btn-refresh');
+    state.cooldownUntil = Date.now() + ms;
+    btn.disabled = true;
+    var update = function () {
+      var left = Math.ceil((state.cooldownUntil - Date.now()) / 1000);
+      if (left <= 0) {
+        if (refreshCooldownTimer) { clearInterval(refreshCooldownTimer); refreshCooldownTimer = null; }
+        btn.disabled = false;
+        btn.textContent = 'Refresh';
+      } else {
+        btn.textContent = 'Tunggu ' + left + ' dtk';
+      }
+    };
+    update();
+    if (refreshCooldownTimer) clearInterval(refreshCooldownTimer);
+    refreshCooldownTimer = setInterval(update, 1000);
   }
 
   async function refresh(force) {
     if (state.loading) return;
+    if (Date.now() < state.cooldownUntil) return; // masih dalam jeda paksa
     state.loading = true;
-    $('btn-refresh').disabled = true;
-    $('btn-refresh').textContent = 'Memuat…';
+    var btn = $('btn-refresh');
+    btn.disabled = true;
+    btn.textContent = 'Memuat…';
     hideBanner();
     $('loading').style.display = 'block';
     try {
-      if (force) {
-        try { localStorage.removeItem(CACHE_KEY); } catch (e) {}
-      }
-      var mk = await loadMarkets();
+      /* force=true: lewati cache markets (fetch segar). Cache lama TIDAK
+       * dihapus — bila fetch gagal, data lama tetap jadi fallback. */
+      var mk = await loadMarkets(!force);
       state.coins = mk.data;
       state.usedCache = mk.fromCache;
-      state.lastUpdated = new Date();
+      state.dataTs = mk.ts;
       state.trending = new Set(await loadTrending());
       readFilters();
       buildRows();
@@ -428,26 +511,31 @@ if (isBrowser) {
       updateMeta();
       $('loading').style.display = 'none';
       if (mk.fromCache) {
-        showBanner('info', 'Menampilkan data cache (≤ 5 menit). Tekan Refresh untuk data terbaru.');
+        showBanner('info', 'Menampilkan data cache dari ' + fmtWIB(new Date(mk.ts)) + '. Tekan Refresh untuk data terbaru.');
       }
-      /* Perkaya 10 teratas dengan chart 7 hari, lalu render ulang. */
+      /* Perkaya 10 teratas dengan chart 7 hari nyata, lalu render ulang.
+       * buildRows() memakai state.chartAvg, jadi skor nyata TIDAK hilang. */
       await enrichWithCharts(state.rows, null);
       buildRows();
       renderTable();
       updateMeta();
     } catch (e) {
       $('loading').style.display = 'none';
-      var cached = cacheGet(CACHE_KEY, 24 * 60 * 60 * 1000); // cache lama, darurat
-      if (cached && cached.length) {
-        state.coins = cached;
+      /* Tabel TIDAK dikosongkan: data terakhir tetap tampil, dan pesan
+       * harus akurat tentang umur data itu. */
+      var stale = cacheGet(CACHE_KEY, 24 * 60 * 60 * 1000); // cache lama, darurat
+      if (stale && stale.data && stale.data.length) {
+        if (!state.coins.length) {
+          state.coins = stale.data;
+          readFilters();
+          buildRows();
+          renderTable();
+        }
         state.usedCache = true;
-        state.lastUpdated = new Date();
-        readFilters();
-        buildRows();
-        renderTable();
+        state.dataTs = stale.ts;
         updateMeta();
-        showBanner('warn', 'CoinGecko gagal dihubungi (' + esc(e.message) +
-          '). Menampilkan data cache terakhir — angka mungkin sudah tidak segar. ' +
+        showBanner('warn', 'Gagal memuat data baru dari CoinGecko (' + esc(e.message) +
+          '). Menampilkan data terakhir dari ' + fmtWIB(new Date(stale.ts)) + '. ' +
           '<button id="btn-retry">Coba lagi</button>');
         var rb = $('btn-retry');
         if (rb) rb.addEventListener('click', function () { refresh(true); });
@@ -458,14 +546,23 @@ if (isBrowser) {
         var rb2 = $('btn-retry');
         if (rb2) rb2.addEventListener('click', function () { refresh(true); });
       }
+      /* Jeda paksa supaya refresh berurutan tidak memicu rate-limit lagi. */
+      setRefreshCooldown(e && e.status === 429 ? REFRESH_COOLDOWN_429_MS : REFRESH_COOLDOWN_ERR_MS);
     } finally {
       state.loading = false;
-      $('btn-refresh').disabled = false;
-      $('btn-refresh').textContent = 'Refresh';
+      if (Date.now() >= state.cooldownUntil) {
+        btn.disabled = false;
+        btn.textContent = 'Refresh';
+      }
     }
   }
 
   document.addEventListener('DOMContentLoaded', function () {
+    /* Tulis default ke input DULU — nilai yang tampil di first load harus
+     * sama persis dengan nilai yang diterapkan. */
+    state.filters = { minMcap: DEFAULT_FILTERS.minMcap, maxMcap: DEFAULT_FILTERS.maxMcap,
+                      minVol: DEFAULT_FILTERS.minVol, sort: DEFAULT_FILTERS.sort };
+    syncFilterInputs();
     $('btn-refresh').addEventListener('click', function () { refresh(true); });
     $('btn-apply').addEventListener('click', function () {
       readFilters(); buildRows(); renderTable();
@@ -477,13 +574,15 @@ if (isBrowser) {
     $('modal').addEventListener('click', function (e) { if (e.target === $('modal')) closeDetail(); });
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeDetail(); });
     refresh(false);
-    /* Auto-refresh tiap 5 menit, sesuai TTL cache. */
-    setInterval(function () { refresh(true); }, 5 * 60 * 1000);
+    /* Auto-refresh tiap 5 menit, HORMATI cache (refresh(false)): bila cache
+     * masih segar tidak ada fetch baru — tidak menembak CoinGecko sia-sia. */
+    setInterval(function () { refresh(false); }, 5 * 60 * 1000);
   });
 }
 
-/* Node test hook: node -e "const m=require('./app.js'); ..." */
+/* Node test hook: node test.js (atau node -e "const m=require('./app.js'); ...") */
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { computeScore: computeScore, filterCoins: filterCoins, sortCoins: sortCoins,
-    avgDailyVolume: avgDailyVolume, signalFor: signalFor, EXCLUDED_IDS: EXCLUDED_IDS };
+    avgDailyVolume: avgDailyVolume, signalFor: signalFor, fmtUSD: fmtUSD,
+    DEFAULT_FILTERS: DEFAULT_FILTERS, EXCLUDED_IDS: EXCLUDED_IDS };
 }

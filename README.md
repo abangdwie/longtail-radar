@@ -35,9 +35,12 @@ token ekosistem Solana di luar top-50 (`market_cap_rank > 50`), market cap
 - **Filter yang benar-benar bekerja** — rentang market cap (min–maks),
   volume 24j minimum, urutan (Skor / Volume / Market Cap / Perubahan 7d).
 - **Penanganan error yang jujur** — bila CoinGecko rate-limit (429) atau gagal,
-  tampil pesan jelas + pakai data cache (localStorage, TTL 5 menit; cache
-  darurat sampai 24 jam bila tidak ada data segar). Bila tidak ada data sama
-  sekali, tampil state error. **Tidak pernah menampilkan angka palsu/fabrikasi.**
+  tabel TIDAK dikosongkan: tampil data terakhir beserta jamnya yang akurat
+  ("Gagal memuat data baru — menampilkan data terakhir dari HH:MM WIB"),
+  dan tombol Refresh terkunci 30–60 detik supaya tidak menembak ulang saat
+  rate-limit. Cache darurat sampai 24 jam. Bila tidak ada data sama sekali,
+  tampil state error. **Tidak pernah menampilkan angka palsu/fabrikasi.**
+  Format angka: `$63.98M` / `$1.35B` (M = juta, B = miliar) di semua tempat.
 - **Responsif mobile** — tabel scroll horizontal di layar kecil.
 - **Cache 5 menit** — markets + trending di-cache di localStorage; chart per
   token di-cache 10 menit; auto-refresh tiap 5 menit.
@@ -75,6 +78,19 @@ karena tidak bisa dibuktikan berada di luar top-50.
 turnover (dibatasi 24 dari 40 poin) dan skor ditandai **"estimasi"** di tabel
 dan di modal detail — tidak berpura-pura presisi.
 
+**Data nyata diutamakan:** 10 token teratas (berdasarkan skor awal) diambil
+`market_chart` 7 hari-nya dan skor surge-nya dihitung dari rasio volume
+nyata (bukan proksi). Hasil chart disimpan di `state.chartAvg` agar tidak
+hilang saat tabel di-render ulang — ini perbaikan dari bug 10 Des 2026 di
+mana skor chart sempat terbuang oleh `buildRows()` sehingga semua skor
+tampil "estimasi".
+
+**Tanpa API key (keputusan sadar):** situs ini statis (GitHub Pages, tanpa
+backend/build step) — Demo API key yang ditaruh di `app.js` akan menjadi
+publik di repo. Sebagai gantinya: cache 5–10 menit, chart hanya untuk 10
+token teratas, kegagalan chart di-cache 10 menit, dan tombol Refresh punya
+jeda paksa 30–60 detik setelah gagal, supaya tidak memborbardir CoinGecko.
+
 ### Verifikasi dengan data nyata (10 Des 2026, dari VM build)
 
 - `GET /coins/markets` (kategori `solana-ecosystem`, 250 token) → 200,
@@ -88,21 +104,53 @@ dan di modal detail — tidak berpura-pura presisi.
   `ethena` rasio **0,73x** → **34,8**; `coinbase-wrapped-btc` rasio **0,58x** → **12,3**.
   (Minggu ini tidak ada lonjakan volume pada token-token besar itu — skor rendah adalah hasil yang benar, bukan bug.)
 - `node --check app.js` bersih; halaman tersaji 200 via `python3 -m http.server`.
-- **Belum terverifikasi:** render di browser sungguhan (browser lokal VM tidak
-  bisa membuka situs live) — akan dites lewat demo live di browser setelah deploy.
+- **Pemeriksaan browser sungguhan (10 Des 2026, 22:57–23:00 WIB)** — tabel
+  tampil 156 token, modal detail + sparkline + breakdown skor konsisten,
+  filter bekerja (volume min $10jt → 35 token). Ditemukan 5 masalah, semua
+  diperbaiki 10 Des 2026 malam (commit "Perbaikan QA browser"):
+  1. Refresh gagal + pesan error salah → refresh tidak lagi menghapus cache
+     sebelum fetch; gagal fetch menampilkan data terakhir beserta jamnya yang
+     akurat; jeda paksa 60 dtk (429) / 30 dtk (error lain); auto-refresh
+     menghormati cache.
+  2. Semua skor "estimasi" → akar masalah: skor chart terbuang oleh
+     `buildRows()`; diperbaiki dengan `state.chartAvg`, 10 teratas kini
+     memakai rasio volume dari `market_chart` nyata.
+  3. Tabel meluber horizontal di 1920px → `table-layout: fixed` +
+     `<colgroup>` lebar tetap + nama token ellipsis + wrap 1180px.
+  4. Format market cap tidak konsisten ("jt" vs "M") → satu format
+     standar kripto: `$63.98M` / `$1.35B` (M = juta, B = miliar).
+  5. Nilai default filter tidak cocok dengan yang diterapkan → satu sumber
+     kebenaran `DEFAULT_FILTERS`, input ditulis ulang dari state saat first load.
+- **Verifikasi pasca-perbaikan (10 Des 2026, ~23:08 WIB):** `node test.js`
+  **28/28 tes lolos** (rumus skor nyata/proksi, `fmtUSD`, filter default,
+  `filterCoins`, sinyal). Smoke test API nyata via curl: 155 token lolos
+  filter; `fight-2` chart 7 hari nyata (169 titik `total_volumes`,
+  avgVol7d $42,4jt) → rasio surge **0,93x**, surge **0/40**, total **56,5**,
+  `estimated=false` (dengan proksi lama skornya 78,6 — data nyata ternyata
+  menunjukkan volumenya tidak melonjak; skor yang lebih rendah adalah hasil
+  yang jujur). `fmtUSD`: $65.25M / $39.35M.
+- **Belum terverifikasi:** render pasca-perbaikan di browser sungguhan
+  (browser lokal VM tidak bisa membuka situs live) — akan dicek lagi lewat
+  demo live di browser setelah redeploy.
 
 ## Screenshots
 
-Akan ditambahkan setelah deploy. (Belum ada screenshot — tidak ada yang difabrikasi.)
+- `qa-screenshots/demo-main-01.png` dan `qa-screenshots/demo-modal-01.png`:
+  tangkapan QA browser 10 Des 2026 **sebelum perbaikan** (bukti masalah #3 —
+  tabel terpotong di "MARKET CAP" — dan tampilan modal). Screenshot
+  pasca-perbaikan akan ditambahkan setelah cek browser berikutnya.
+  Tidak ada screenshot yang difabrikasi.
 
 ## Struktur repo
 
 ```
 index.html      — struktur halaman + legenda rumus
 app.js          — fetch CoinGecko, logika skor (fungsi murni, bisa dites di Node), render, filter, modal
-styles.css      — tema gelap, responsif
+styles.css      — tema gelap, responsif, layout tabel tetap
+test.js         — tes regresi Node (node test.js), 28 cek: rumus skor, fmtUSD, filter, sinyal
 README.md       — dokumen ini
 submit-draft.md — draf submisi hackathon
+qa-screenshots/ — tangkapan QA browser (pra-perbaikan, bukti)
 ```
 
 ## Catatan
