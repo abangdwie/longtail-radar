@@ -10,8 +10,16 @@ var TREND_KEY = 'ltr_trending_v1';
 var CHART_PREFIX = 'ltr_chart_v1_';
 var CACHE_TTL_MS = 5 * 60 * 1000;      // markets + trending: 5 menit
 var CHART_TTL_MS = 10 * 60 * 1000;     // market_chart per token: 10 menit
-var MAX_CHART_TOKENS = 10;             // hanya 10 token teratas yang diambil chart-nya
-var CHART_CONCURRENCY = 2;
+/* Enrichment chart 7 hari — HANYA token teratas, sequential + jeda, supaya
+ * tidak kena rate-limit CoinGecko (API publik tanpa key).
+ * Pass 1: 15 teratas berdasarkan skor proksi. Pass 2: setelah skor nyata
+ * dihitung dan peringkat berubah, ambil chart untuk token yang kini masuk
+ * 10 besar tapi belum punya chart — targetnya KE-10 TERATAS semuanya
+ * memakai data chart nyata. Total percobaan dibatasi per siklus refresh. */
+var MAX_CHART_TOKENS = 15;
+var MAX_CHART_ATTEMPTS = 25;
+var CHART_DELAY_MS = 5000;             // jeda antar request chart (sequential)
+var CHART_429_BACKOFF_MS = 15 * 1000;  // jeda setelah 429 sebelum retry token yang sama
 var REFRESH_COOLDOWN_429_MS = 60 * 1000;  // jeda paksa setelah rate-limit 429
 var REFRESH_COOLDOWN_ERR_MS = 30 * 1000;  // jeda paksa setelah error lain
 
@@ -164,7 +172,15 @@ function fmtPrice(v) {
   if (v >= 1000) return '$' + v.toLocaleString('en-US', { maximumFractionDigits: 2 });
   if (v >= 1) return '$' + v.toFixed(2);
   if (v >= 0.01) return '$' + v.toFixed(4);
-  return '$' + v.toPrecision(3);
+  if (v > 0) {
+    /* Harga sangat kecil: desimal biasa dengan ~3 digit signifikan, TANPA
+     * notasi ilmiah — toPrecision(3) menghasilkan "$2.11e-10" yang tidak
+     * terbaca (ditemukan di QA: BABYDOGE $2.11e-10, Rekt $5.28e-8). */
+    var digits = Math.max(3, Math.ceil(-Math.log10(v)) + 2);
+    digits = Math.min(digits, 15);
+    return '$' + v.toFixed(digits);
+  }
+  return '$0';
 }
 function fmtPct(v) {
   v = num(v);
@@ -208,7 +224,14 @@ async function fetchJSON(url) {
   var res = await fetch(url, { headers: { 'Accept': 'application/json' } });
   if (res.status === 429) {
     var err = new Error('CoinGecko rate limit (429). Coba lagi sebentar lagi.');
-    err.status = 429; throw err;
+    err.status = 429;
+    /* Hormati Retry-After bila CoinGecko mengirimnya (detik). */
+    var ra = res.headers && res.headers.get && res.headers.get('Retry-After');
+    if (ra) {
+      var secs = parseFloat(ra);
+      if (Number.isFinite(secs) && secs > 0) err.retryAfterMs = secs * 1000;
+    }
+    throw err;
   }
   if (!res.ok) {
     var err2 = new Error('CoinGecko mengembalikan HTTP ' + res.status);
@@ -257,46 +280,98 @@ async function loadChart(id) {
     }
     return cached.data;
   }
-  try {
-    var data = await fetchJSON(API_BASE + '/coins/' + encodeURIComponent(id) +
-      '/market_chart?vs_currency=usd&days=7');
-  } catch (e) {
-    /* Jangan tembak ulang endpoint yang sama tiap refresh — simpan penanda
-     * gagal selama TTL chart, supaya skor jatuh ke proksi + label estimasi
-     * tanpa memborbardir CoinGecko. */
-    cacheSet(key, { failed: true });
-    throw e;
+  /* 429 = rate-limit, bukan kegagalan permanen token itu: tunggu (backoff,
+   * hormati Retry-After) lalu coba SEKALI lagi sebelum menandai gagal.
+   * Tanpa retry ini, satu burst 429 membuat token kehilangan chart selama
+   * 10 menit penuh (cache gagal) — itulah yang membuat cakupan chart
+   * pasca-QA hanya 6 token. Error lain langsung ditandai gagal. */
+  var tried429 = false;
+  while (true) {
+    try {
+      var data = await fetchJSON(API_BASE + '/coins/' + encodeURIComponent(id) +
+        '/market_chart?vs_currency=usd&days=7');
+      cacheSet(key, data);
+      return data;
+    } catch (e) {
+      if (e && e.status === 429 && !tried429) {
+        tried429 = true;
+        var wait = Math.max(CHART_429_BACKOFF_MS, (e.retryAfterMs || 0));
+        await new Promise(function (r) { setTimeout(r, wait); });
+        continue;
+      }
+      /* Jangan tembak ulang endpoint yang sama tiap refresh — simpan penanda
+       * gagal selama TTL chart, supaya skor jatuh ke proksi + label estimasi
+       * tanpa memborbardir CoinGecko. */
+      cacheSet(key, { failed: true });
+      throw e;
+    }
   }
-  cacheSet(key, data);
-  return data;
 }
 
-/* Ambil chart bertahap untuk N token teratas, concurrency kecil + jeda.
- * Hasil disimpan di state.chartAvg agar buildRows() bisa menghitung skor
- * nyata — dan TIDAK hilang saat buildRows() dipanggil ulang. */
-async function enrichWithCharts(rows, onProgress) {
-  var top = rows.slice(0, MAX_CHART_TOKENS);
-  var queue = top.slice();
-  var workers = [];
-  for (var w = 0; w < CHART_CONCURRENCY; w++) {
-    workers.push((async function () {
-      while (queue.length) {
-        var row = queue.shift();
-        try {
-          var chart = await loadChart(row.coin.id);
-          var avg = avgDailyVolume(chart.total_volumes);
-          if (avg) state.chartAvg[row.coin.id] = avg;
-        } catch (e) {
-          /* Chart gagal/rate-limit: tidak ada data chart -> skor tetap
-           * proksi turnover + label estimasi. Penanda gagal sudah di-cache
-           * di loadChart, jadi tidak ditembak ulang dalam 10 menit. */
-        }
-        if (onProgress) onProgress();
-        await new Promise(function (r) { setTimeout(r, 1200); });
-      }
-    })());
+/* Token 10 besar (rows sudah terurut by skor) yang masih tanpa chart nyata.
+ * Fungsi murni — dipakai pass 2 enrichment dan dites di Node. */
+function missingTopIds(rows, chartAvg, n) {
+  var out = [];
+  var top = (rows || []).slice(0, n == null ? 10 : n);
+  for (var i = 0; i < top.length; i++) {
+    var id = top[i] && top[i].coin && top[i].coin.id;
+    if (id && typeof chartAvg[id] !== 'number') out.push(id);
   }
-  await Promise.all(workers);
+  return out;
+}
+
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+/* Ambil chart bertahap untuk token teratas, SEQUENTIAL + jeda (bukan
+ * paralel) — 250 request sekaligus / 2 worker paralel adalah yang memicu
+ * rate-limit CoinGecko di QA sebelumnya. Hasil disimpan di state.chartAvg
+ * agar buildRows() bisa menghitung skor nyata — dan TIDAK hilang saat
+ * buildRows() dipanggil ulang. onProgress dipanggil tiap chart selesai
+ * (berhasil/gagal) agar tabel di-render ulang secara progresif. */
+async function enrichWithCharts(rows, onProgress) {
+  var attempted = {};
+  var attempts = 0;
+  async function fetchOne(id) {
+    if (attempted[id] || attempts >= MAX_CHART_ATTEMPTS) return;
+    attempted[id] = true;
+    attempts++;
+    try {
+      var chart = await loadChart(id);
+      var avg = avgDailyVolume(chart.total_volumes);
+      if (avg) state.chartAvg[id] = avg;
+    } catch (e) {
+      /* Chart gagal/rate-limit: tidak ada data chart -> skor tetap
+       * proksi turnover + label estimasi. Penanda gagal sudah di-cache
+       * di loadChart, jadi tidak ditembak ulang dalam 10 menit. */
+    }
+    if (onProgress) onProgress();
+  }
+  /* Pass 1: 15 teratas berdasarkan skor proksi, sequential + jeda. */
+  var top = rows.slice(0, MAX_CHART_TOKENS);
+  for (var i = 0; i < top.length; i++) {
+    if (attempts >= MAX_CHART_ATTEMPTS) break;
+    await fetchOne(top[i].coin.id);
+    if (i < top.length - 1) await sleep(CHART_DELAY_MS);
+  }
+  /* Pass 2 (LOOP): skor nyata bisa mengubah peringkat — token yang tadinya
+   * di luar 15 besar bisa masuk 10 besar, dan sebaliknya. Satu ronde tidak
+   * cukup: di smoke test live, dogwifcoin + official-trump diambil di pass 2
+   * lalu skor nyata mereka turun keluar dari 10 besar, sehingga
+   * societe-generale-forge-eurcv naik ke #9 tanpa chart (9/10). Maka:
+   * selama masih ada token 10 besar tanpa chart DAN masih ada budget,
+   * ambil chart untuk yang pertama, lalu peringkatkan ulang — sampai 10
+   * besar lengkap ber-chart atau budget habis. Token yang sudah dicoba
+   * dan gagal tidak diulang (filter attempted) supaya loop tidak berputar
+   * di tempat. */
+  while (attempts < MAX_CHART_ATTEMPTS) {
+    buildRows();
+    var missing = missingTopIds(state.rows, state.chartAvg, 10).filter(function (id) {
+      return !attempted[id];
+    });
+    if (!missing.length) break;
+    await sleep(CHART_DELAY_MS);
+    await fetchOne(missing[0]);
+  }
 }
 
 /* ---------------- Browser-only: state + render ---------------- */
@@ -351,7 +426,7 @@ if (isBrowser) {
     var filtered = filterCoins(state.coins, state.filters);
     var rows = filtered.map(function (c) {
       /* Skor nyata bila chart 7 hari token ini sudah diambil; bila belum
-       * (di luar top-10 atau chart gagal) -> proksi + label estimasi. */
+       * (di luar 15 teratas atau chart gagal) -> proksi + label estimasi. */
       var avg = state.chartAvg[c.id];
       return {
         coin: c,
@@ -513,9 +588,12 @@ if (isBrowser) {
       if (mk.fromCache) {
         showBanner('info', 'Menampilkan data cache dari ' + fmtWIB(new Date(mk.ts)) + '. Tekan Refresh untuk data terbaru.');
       }
-      /* Perkaya 10 teratas dengan chart 7 hari nyata, lalu render ulang.
-       * buildRows() memakai state.chartAvg, jadi skor nyata TIDAK hilang. */
-      await enrichWithCharts(state.rows, null);
+      /* Perkaya token teratas dengan chart 7 hari nyata (pass 1: 15 teratas
+       * by skor proksi; pass 2: tutup kekurangan di 10 besar setelah
+       * re-ranking), render progresif tiap chart selesai — lalu render
+       * ulang final. buildRows() memakai state.chartAvg, jadi skor nyata
+       * TIDAK hilang. */
+      await enrichWithCharts(state.rows, function () { buildRows(); renderTable(); });
       buildRows();
       renderTable();
       updateMeta();
@@ -583,6 +661,9 @@ if (isBrowser) {
 /* Node test hook: node test.js (atau node -e "const m=require('./app.js'); ...") */
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { computeScore: computeScore, filterCoins: filterCoins, sortCoins: sortCoins,
-    avgDailyVolume: avgDailyVolume, signalFor: signalFor, fmtUSD: fmtUSD,
+    avgDailyVolume: avgDailyVolume, signalFor: signalFor, fmtUSD: fmtUSD, fmtPrice: fmtPrice,
+    missingTopIds: missingTopIds,
+    MAX_CHART_TOKENS: MAX_CHART_TOKENS, MAX_CHART_ATTEMPTS: MAX_CHART_ATTEMPTS,
+    CHART_DELAY_MS: CHART_DELAY_MS, CHART_429_BACKOFF_MS: CHART_429_BACKOFF_MS,
     DEFAULT_FILTERS: DEFAULT_FILTERS, EXCLUDED_IDS: EXCLUDED_IDS };
 }

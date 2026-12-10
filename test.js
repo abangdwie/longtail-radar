@@ -72,6 +72,49 @@ check('filterCoins tolak stablecoin tether', m.filterCoins([{ id: 'tether', mark
 check('filterCoins terapkan minVol 1jt (156 -> 111 di data nyata)', m.filterCoins(base, { minVol: 1000000 }).length === 1 &&
   m.filterCoins([{ id: 'y', market_cap_rank: 100, market_cap: 5000000, total_volume: 999999 }], { minVol: 1000000 }).length === 0);
 
+/* --- #6: fmtPrice harga sangat kecil TANPA notasi ilmiah --- */
+check('fmtPrice 2.11e-10 -> $0.000000000211 (bukan 2.11e-10)', m.fmtPrice(2.11e-10) === '$0.000000000211', m.fmtPrice(2.11e-10));
+check('fmtPrice 5.28e-8 -> $0.0000000528', m.fmtPrice(5.28e-8) === '$0.0000000528', m.fmtPrice(5.28e-8));
+check('fmtPrice 0.000123 -> $0.000123', m.fmtPrice(0.000123) === '$0.000123', m.fmtPrice(0.000123));
+check('fmtPrice tanpa "e" untuk harga kecil', !/e/i.test(m.fmtPrice(1.7e-11)), m.fmtPrice(1.7e-11));
+check('fmtPrice 0.0312 -> $0.0312', m.fmtPrice(0.0312) === '$0.0312', m.fmtPrice(0.0312));
+check('fmtPrice 0.005 -> $0.00500', m.fmtPrice(0.005) === '$0.00500', m.fmtPrice(0.005));
+check('fmtPrice 2.5 -> $2.50', m.fmtPrice(2.5) === '$2.50', m.fmtPrice(2.5));
+check('fmtPrice 1234.5 -> $1,234.5', m.fmtPrice(1234.5) === '$1,234.5', m.fmtPrice(1234.5));
+check('fmtPrice 0 -> $0', m.fmtPrice(0) === '$0', m.fmtPrice(0));
+
+/* --- #7: cakupan chart 7 hari — 10 teratas harus bisa dapat chart nyata --- */
+check('MAX_CHART_TOKENS = 15 (pass 1)', m.MAX_CHART_TOKENS === 15, String(m.MAX_CHART_TOKENS));
+check('MAX_CHART_ATTEMPTS = 25 (pass 1 + pass 2 loop)', m.MAX_CHART_ATTEMPTS === 25, String(m.MAX_CHART_ATTEMPTS));
+check('CHART_DELAY_MS >= 4000 (sequential, hormati rate-limit)', m.CHART_DELAY_MS >= 4000, String(m.CHART_DELAY_MS));
+check('CHART_429_BACKOFF_MS >= 10000', m.CHART_429_BACKOFF_MS >= 10000, String(m.CHART_429_BACKOFF_MS));
+
+/* missingTopIds: pass 2 menemukan token 10 besar yang belum punya chart. */
+function fakeRows(n) {
+  var rows = [];
+  for (var i = 0; i < n; i++) rows.push({ coin: { id: 't' + i }, score: { total: 100 - i } });
+  return rows;
+}
+var rows12 = fakeRows(12);
+var avgSome = { t0: 1, t1: 1, t3: 1 }; // t2, t4..t9 belum punya chart
+check('missingTopIds: 10 besar tanpa chart = t2,t4,t5,t6,t7,t8,t9',
+  JSON.stringify(m.missingTopIds(rows12, avgSome, 10)) === JSON.stringify(['t2', 't4', 't5', 't6', 't7', 't8', 't9']),
+  JSON.stringify(m.missingTopIds(rows12, avgSome, 10)));
+var avgAll = {};
+for (var k = 0; k < 10; k++) avgAll['t' + k] = 1;
+check('missingTopIds: kosong bila 10 besar semua punya chart', m.missingTopIds(rows12, avgAll, 10).length === 0,
+  JSON.stringify(m.missingTopIds(rows12, avgAll, 10)));
+check('missingTopIds: token di luar 10 besar tidak dihitung', m.missingTopIds(rows12, avgSome, 10).indexOf('t10') === -1 &&
+  m.missingTopIds(rows12, avgSome, 10).indexOf('t11') === -1);
+/* Pass 1 mengambil 15 teratas dari baris yang sudah terurut skor proksi. */
+check('pass 1: 15 teratas dari 20 baris', fakeRows(20).slice(0, m.MAX_CHART_TOKENS).length === 15);
+/* Skenario QA 10 Des 23:11 WIB: hanya 2 dari 10 besar punya chart nyata
+ * (WOO, Sushi) — pass 2 harus menarget 8 sisanya, bukan diam. */
+var qaRows = fakeRows(10);
+var qaAvg = { t0: 1, t1: 1 };
+check('skenario QA: pass 2 menarget 8 token 10 besar yang masih estimasi',
+  m.missingTopIds(qaRows, qaAvg, 10).length === 8, String(m.missingTopIds(qaRows, qaAvg, 10).length));
+
 /* --- signalFor --- */
 var sig = m.signalFor(coin, m.computeScore(coin, avg, true));
 check('signal trending+surge -> "Volume melonjak • Trending"', sig === 'Volume melonjak • Trending', sig);

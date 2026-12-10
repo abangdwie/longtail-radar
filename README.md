@@ -53,7 +53,7 @@ Tanpa API key — semua endpoint publik, fetch langsung dari browser.
 | --- | --- |
 | `GET /coins/markets?vs_currency=usd&category=solana-ecosystem&order=market_cap_desc&per_page=250&page=1&sparkline=true&price_change_percentage=24h,7d` | Daftar 250 token Solana + harga, market cap, volume, perubahan 7d/24j, sparkline 7 hari |
 | `GET /search/trending` | Komponen Trending pada skor (15 poin bila token sedang trending) |
-| `GET /coins/{id}/market_chart?vs_currency=usd&days=7` | Rata-rata volume harian 7 hari (array `total_volumes`) untuk komponen Volume surge — hanya untuk 10 token teratas, diambil bertahap (concurrency 2, jeda 1,2 dtk), dengan cache localStorage |
+| `GET /coins/{id}/market_chart?vs_currency=usd&days=7` | Rata-rata volume harian 7 hari (array `total_volumes`) untuk komponen Volume surge — HANYA token teratas: pass 1 = 15 teratas by skor proksi, diambil SEQUENTIAL dengan jeda 5 dtk; pass 2 = LOOP sampai 10 besar lengkap ber-chart atau budget 25 percobaan habis (satu token per iterasi, lalu re-ranking). 429 di-retry sekali setelah backoff 15 dtk (hormati `Retry-After`); kegagalan di-cache 10 menit. Cache localStorage |
 
 Daftar pengecualian stablecoin & wrapped:
 `tether, usd-coin, dai, frax, usdd, first-digital-usd, paypal-usd, true-usd,
@@ -78,18 +78,30 @@ karena tidak bisa dibuktikan berada di luar top-50.
 turnover (dibatasi 24 dari 40 poin) dan skor ditandai **"estimasi"** di tabel
 dan di modal detail — tidak berpura-pura presisi.
 
-**Data nyata diutamakan:** 10 token teratas (berdasarkan skor awal) diambil
-`market_chart` 7 hari-nya dan skor surge-nya dihitung dari rasio volume
-nyata (bukan proksi). Hasil chart disimpan di `state.chartAvg` agar tidak
+**Data nyata diutamakan:** 15 token teratas (berdasarkan skor proksi awal)
+diambil `market_chart` 7 hari-nya secara sequential dengan jeda 5 detik
+(bukan paralel — request chart paralel/serentak adalah yang memicu
+rate-limit CoinGecko di QA 10 Des 2026 malam, sehingga hanya ~6 token yang
+kebagian chart dan 8 dari 10 besar tetap "estimasi"). Setelah skor nyata
+dihitung dan peringkat berubah, pass 2 (LOOP) mengambil chart untuk token
+yang kini masuk 10 besar tapi belum punya chart — satu per iterasi, lalu
+peringkatkan ulang — sampai KE-10 TERATAS semuanya memakai rasio volume
+dari `market_chart` nyata (bukan proksi), bila API mengizinkan. Satu ronde
+pass 2 TIDAK cukup (dibuktikan smoke test live pertama: 9/10), karena
+token yang masuk 10 besar lewat pass 2 bisa keluar lagi setelah skor
+nyatanya dihitung. Hasil chart disimpan di `state.chartAvg` agar tidak
 hilang saat tabel di-render ulang — ini perbaikan dari bug 10 Des 2026 di
 mana skor chart sempat terbuang oleh `buildRows()` sehingga semua skor
-tampil "estimasi".
+tampil "estimasi". Bila sebagian chart tetap gagal (429 berulang), label
+"estimasi" tetap jujur seperti sebelumnya.
 
 **Tanpa API key (keputusan sadar):** situs ini statis (GitHub Pages, tanpa
 backend/build step) — Demo API key yang ditaruh di `app.js` akan menjadi
-publik di repo. Sebagai gantinya: cache 5–10 menit, chart hanya untuk 10
-token teratas, kegagalan chart di-cache 10 menit, dan tombol Refresh punya
-jeda paksa 30–60 detik setelah gagal, supaya tidak memborbardir CoinGecko.
+publik di repo. Sebagai gantinya: cache 5–10 menit, chart hanya untuk token
+teratas (pass 1: 15, pass 2 loop: tutup 10 besar, maks 25 percobaan, sequential
++ jeda 5 dtk, retry 429 sekali setelah backoff 15 dtk), kegagalan chart
+di-cache 10 menit, dan tombol Refresh punya jeda paksa 30–60 detik setelah
+gagal, supaya tidak memborbardir CoinGecko.
 
 ### Verifikasi dengan data nyata (10 Des 2026, dari VM build)
 
@@ -132,13 +144,38 @@ jeda paksa 30–60 detik setelah gagal, supaya tidak memborbardir CoinGecko.
 - **Belum terverifikasi:** render pasca-perbaikan di browser sungguhan
   (browser lokal VM tidak bisa membuka situs live) — akan dicek lagi lewat
   demo live di browser setelah redeploy.
+- **Perbaikan cakupan chart 7 hari (10 Des 2026, ~23:24 WIB):** QA browser
+  23:11–23:14 WIB menemukan hanya 2 dari 10 besar ber-chart nyata (WOO,
+  Sushi); 8 lainnya "estimasi". Akar masalah: request chart paralel +
+  jeda 1,2 dtk memicu rate-limit CoinGecko (API publik tanpa key), dan
+  kegagalan 429 langsung di-cache 10 menit tanpa retry. Perbaikan: pass 1
+  = 15 teratas sequential + jeda 5 dtk; 429 di-retry sekali setelah backoff
+  (hormati `Retry-After` dari CoinGecko — 60 dtk saat dites); pass 2 =
+  LOOP sampai 10 besar lengkap ber-chart atau budget 25 percobaan habis;
+  harga sangat kecil diformat desimal biasa (`$0.000000000211`, bukan
+  `$2.11e-10`). Smoke test live 1 (jeda 2,5 dtk, pass 2 satu ronde, cold
+  run): **9/10** — dogwifcoin + official-trump masuk 10 besar lewat pass 2
+  lalu keluar lagi setelah skor nyatanya dihitung, dan
+  `societe-generale-forge-eurcv` naik ke #9 tanpa chart; inilah bukti pass
+  2 harus loop (3× 429, semua pulih setelah backoff; 237 dtk). Smoke test
+  live 2 (jeda 5 dtk, pass 2 loop, cold run tanpa cache): **10/10 top-10
+  ber-chart nyata, 18/18 request chart berhasil, 0× 429, 110 dtk** — 10
+  besar final: metaplex 68,8; woo-network 58; sushi 57,9; apecoin 57,7;
+  bio-protocol 52,9; chip-2 50,6; starknet 42,2; fight-2 41,6 (surge 0/40,
+  rasio 0,93x); bless-2 40,3; portal-2 40,1. `node test.js` **46/46 tes
+  lolos** (termasuk regresi `fmtPrice` tanpa notasi ilmiah dan
+  `missingTopIds` untuk pass 2). Screenshot README diganti dengan bukti
+  pasca-perbaikan (`demo-main-fixed-01.png`, `demo-modal-fixed-01.png`).
 
 ## Screenshots
 
+- `qa-screenshots/demo-main-fixed-01.png` dan `qa-screenshots/demo-modal-fixed-01.png`:
+  tangkapan QA browser 10 Des 2026 **pasca-perbaikan** (tabel muat penuh di
+  1920px, format `$63.98M` konsisten, filter default benar) — bukti perbaikan
+  5 masalah QA pertama.
 - `qa-screenshots/demo-main-01.png` dan `qa-screenshots/demo-modal-01.png`:
   tangkapan QA browser 10 Des 2026 **sebelum perbaikan** (bukti masalah #3 —
-  tabel terpotong di "MARKET CAP" — dan tampilan modal). Screenshot
-  pasca-perbaikan akan ditambahkan setelah cek browser berikutnya.
+  tabel terpotong di "MARKET CAP" — dan tampilan modal).
   Tidak ada screenshot yang difabrikasi.
 
 ## Struktur repo
@@ -147,7 +184,8 @@ jeda paksa 30–60 detik setelah gagal, supaya tidak memborbardir CoinGecko.
 index.html      — struktur halaman + legenda rumus
 app.js          — fetch CoinGecko, logika skor (fungsi murni, bisa dites di Node), render, filter, modal
 styles.css      — tema gelap, responsif, layout tabel tetap
-test.js         — tes regresi Node (node test.js), 28 cek: rumus skor, fmtUSD, filter, sinyal
+test.js         — tes regresi Node (node test.js), 46 cek: rumus skor, fmtUSD, fmtPrice, filter, sinyal, cakupan chart
+test-live.js    — smoke test LIVE terhadap API CoinGecko nyata (node test-live.js, ~1-2 menit): berapa dari 10 teratas yang ber-chart nyata; keluar 0 bila 10/10
 README.md       — dokumen ini
 submit-draft.md — draf submisi hackathon
 qa-screenshots/ — tangkapan QA browser (pra-perbaikan, bukti)
